@@ -1,0 +1,228 @@
+# ═══════════════════════════════════════════════════════════
+#  Street Reign — CI/CD Pipeline (GitHub Actions)
+#
+#  Triggers:
+#    push to develop → test + deploy STAGING
+#    push to main    → test + deploy PRODUCTION (with rollback)
+#
+#  Required GitHub Secrets:
+#    AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+#    AWS_REGION, AWS_ACCOUNT_ID
+#    EKS_CLUSTER_NAME
+#    SLACK_WEBHOOK_URL  (optional)
+# ═══════════════════════════════════════════════════════════
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      env:
+        description: Environment
+        type: choice
+        options: [staging, prod]
+        default: staging
+
+env:
+  AWS_REGION:   ${{ secrets.AWS_REGION }}
+  ECR_BACKEND:  ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/streetreign-backend
+  ECR_FRONTEND: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/streetreign-frontend
+
+# ────────────────────────────────────────────────────────────
+jobs:
+
+  # ── 1. TEST ───────────────────────────────────────────────
+  test:
+    name: 🧪 Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env: { POSTGRES_DB: streetreign_test, POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 10s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with: { node-version: "20", cache: npm, cache-dependency-path: backend/package-lock.json }
+
+      - run: npm ci
+        working-directory: backend
+
+      - name: Run migrations
+        run: psql postgresql://postgres:postgres@localhost:5432/streetreign_test -f database/migrations/001_initial.sql
+
+      - name: Jest tests
+        working-directory: backend
+        env:
+          NODE_ENV: test
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: streetreign_test
+          DB_USER: postgres
+          DB_PASSWORD: postgres
+          DB_SSL: "false"
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: test_secret_123
+        run: npm test
+
+  # ── 2. SECURITY SCAN ──────────────────────────────────────
+  security:
+    name: 🔒 Security
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aquasecurity/trivy-action@master
+        with: { scan-type: fs, scan-ref: backend/, severity: "CRITICAL,HIGH", exit-code: "1", ignore-unfixed: "true" }
+      - name: npm audit
+        working-directory: backend
+        run: npm audit --audit-level=high
+        continue-on-error: true
+
+  # ── 3. BUILD & PUSH ───────────────────────────────────────
+  build:
+    name: 🐳 Build & Push
+    runs-on: ubuntu-latest
+    needs: [test, security]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || github.event_name == 'workflow_dispatch'
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Generate tag
+        id: tag
+        run: |
+          TAG="${{ github.ref_name }}-$(echo $GITHUB_SHA | head -c8)-$(date +%Y%m%d%H%M%S)"
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build & push backend
+        uses: docker/build-push-action@v5
+        with:
+          context: backend/
+          push: true
+          tags: |
+            ${{ env.ECR_BACKEND }}:${{ steps.tag.outputs.tag }}
+            ${{ env.ECR_BACKEND }}:latest
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+      - name: Build & push frontend
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend/
+          push: true
+          tags: |
+            ${{ env.ECR_FRONTEND }}:${{ steps.tag.outputs.tag }}
+            ${{ env.ECR_FRONTEND }}:latest
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+  # ── 4. DEPLOY STAGING ────────────────────────────────────
+  deploy-staging:
+    name: 🚀 Staging
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/develop'
+    environment: { name: staging, url: "https://dev.streetreign.yourdomain.com" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+
+      - name: Deploy
+        env: { TAG: "${{ needs.build.outputs.tag }}" }
+        run: |
+          sed -i "s|YOUR_ACCOUNT|${{ secrets.AWS_ACCOUNT_ID }}|g" k8s/manifests.yaml
+          kubectl apply -f k8s/manifests.yaml
+          kubectl set image deployment/sr-backend  backend=${{ env.ECR_BACKEND }}:${TAG}  -n streetreign
+          kubectl set image deployment/sr-frontend frontend=${{ env.ECR_FRONTEND }}:${TAG} -n streetreign
+
+      - run: |
+          kubectl rollout status deployment/sr-backend  -n streetreign --timeout=5m
+          kubectl rollout status deployment/sr-frontend -n streetreign --timeout=5m
+
+  # ── 5. DEPLOY PRODUCTION ─────────────────────────────────
+  deploy-prod:
+    name: 🚀 Production
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    environment: { name: production, url: "https://streetreign.yourdomain.com" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+
+      - name: Deploy to production
+        env: { TAG: "${{ needs.build.outputs.tag }}" }
+        run: |
+          sed -i "s|YOUR_ACCOUNT|${{ secrets.AWS_ACCOUNT_ID }}|g" k8s/manifests.yaml
+          kubectl apply -f k8s/manifests.yaml
+          kubectl set image deployment/sr-backend  backend=${{ env.ECR_BACKEND }}:${TAG}  -n streetreign
+          kubectl set image deployment/sr-frontend frontend=${{ env.ECR_FRONTEND }}:${TAG} -n streetreign
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/sr-backend  -n streetreign --timeout=10m
+          kubectl rollout status deployment/sr-frontend -n streetreign --timeout=10m
+
+      - name: Health check
+        run: |
+          sleep 20
+          curl -sf https://streetreign.yourdomain.com/health | grep '"status":"ok"'
+          echo "✅ Production OK"
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "⚠️ Rolling back..."
+          kubectl rollout undo deployment/sr-backend  -n streetreign
+          kubectl rollout undo deployment/sr-frontend -n streetreign
+
+      - name: Slack — success
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: '{"text":"✅ Street Reign *${{ needs.build.outputs.tag }}* → production ✓ by ${{ github.actor }}"}'
+        env: { SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}" }
+
+      - name: Slack — failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: '{"text":"🚨 Street Reign deploy FAILED + rolled back. SHA: ${{ github.sha }}"}'
+        env: { SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}" }

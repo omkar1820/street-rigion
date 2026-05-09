@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Street Reign — Open World 2D</title>
+  <link rel="stylesheet" href="/css/game.css"/>
+</head>
+<body>
+  <div id="loading-screen">
+    <div class="loading-logo">STREET REIGN</div>
+    <div class="loading-bar-wrap"><div id="loading-bar"></div></div>
+    <div id="loading-text">Initializing world...</div>
+  </div>
+
+  <div id="hud" class="hidden">
+    <div id="hud-top">
+      <div id="minimap-container">
+        <canvas id="minimap" width="160" height="160"></canvas>
+        <div id="minimap-label">MAP</div>
+      </div>
+      <div id="stats-panel">
+        <div class="stat-row"><span class="stat-label">HEALTH</span>
+          <div class="stat-bar"><div id="health-bar" class="bar-fill health"></div></div>
+          <span id="health-val">100</span></div>
+        <div class="stat-row"><span class="stat-label">ARMOR</span>
+          <div class="stat-bar"><div id="armor-bar" class="bar-fill armor"></div></div>
+          <span id="armor-val">0</span></div>
+        <div class="stat-row"><span class="stat-label">WANTED</span>
+          <div id="wanted-stars">
+            <span class="star" id="s1">★</span><span class="star" id="s2">★</span>
+            <span class="star" id="s3">★</span><span class="star" id="s4">★</span>
+            <span class="star" id="s5">★</span>
+          </div></div>
+      </div>
+    </div>
+    <div id="hud-bottom">
+      <div id="cash-display">$<span id="cash-val">0</span></div>
+      <div id="weapon-display">
+        <span id="weapon-name">Fists</span>
+        <span id="ammo-count"></span>
+      </div>
+      <div id="controls-hint">WASD Move · SHIFT Sprint · F Enter Car · SPACE Attack · ESC Pause</div>
+    </div>
+    <div id="notification-area"></div>
+  </div>
+
+  <canvas id="game-canvas"></canvas>
+
+  <div id="menu-screen">
+    <div class="menu-logo">STREET REIGN</div>
+    <div class="menu-tagline">Open World · Top Down · No Rules</div>
+    <button class="menu-btn" id="btn-play">NEW GAME</button>
+    <button class="menu-btn" id="btn-continue" style="display:none">CONTINUE</button>
+    <button class="menu-btn secondary" id="btn-settings">SETTINGS</button>
+    <div class="menu-version">v1.0.0 · Canvas2D Engine</div>
+  </div>
+
+  <div id="pause-screen" class="hidden overlay-dark">
+    <div class="pause-box">
+      <div class="pause-title">PAUSED</div>
+      <button class="menu-btn" id="btn-resume">RESUME</button>
+      <button class="menu-btn secondary" id="btn-quit-menu">QUIT TO MENU</button>
+    </div>
+  </div>
+
+  <script src="/js/engine.js"></script>
+</body>
+</html>

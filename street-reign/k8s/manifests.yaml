@@ -1,0 +1,229 @@
+# ═══════════════════════════════════════════════════════════
+#  Street Reign — Kubernetes Manifests (AWS EKS)
+#  Apply: kubectl apply -f k8s/
+# ═══════════════════════════════════════════════════════════
+
+# ── Namespace ──────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: streetreign
+  labels: { app: streetreign }
+
+---
+# ── ConfigMap ──────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sr-config
+  namespace: streetreign
+data:
+  NODE_ENV:    production
+  PORT:        "3000"
+  DB_PORT:     "5432"
+  DB_NAME:     streetreign
+  DB_USER:     postgres
+  DB_SSL:      "true"
+  WORLD_SEED:  "42"
+  JWT_EXPIRES: "7d"
+
+---
+# ── Secret  (replace base64 values before deploying!) ─────
+# echo -n "your_value" | base64
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sr-secrets
+  namespace: streetreign
+type: Opaque
+data:
+  DB_PASSWORD: cG9zdGdyZXM=                    # postgres
+  JWT_SECRET:  Y2hhbmdlX21lX2luX3Byb2Q=        # change_me_in_prod
+  DB_HOST:     c3RyZWV0cmVpZ24tcG9zdGdyZXM=    # streetreign-postgres (RDS endpoint in prod)
+  REDIS_URL:   cmVkaXM6Ly9zdHJlZXRyZWlnbi1yZWRpczo2Mzc5  # redis://streetreign-redis:6379
+
+---
+# ── Backend Deployment ─────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sr-backend
+  namespace: streetreign
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: sr-backend }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: { app: sr-backend }
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: backend
+          # Replace with your ECR URL after terraform apply
+          image: YOUR_ACCOUNT.dkr.ecr.ap-south-1.amazonaws.com/streetreign-backend:latest
+          imagePullPolicy: Always
+          ports: [{ containerPort: 3000 }]
+          envFrom:
+            - configMapRef: { name: sr-config }
+          env:
+            - { name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: sr-secrets, key: DB_PASSWORD } } }
+            - { name: JWT_SECRET,  valueFrom: { secretKeyRef: { name: sr-secrets, key: JWT_SECRET  } } }
+            - { name: DB_HOST,     valueFrom: { secretKeyRef: { name: sr-secrets, key: DB_HOST     } } }
+            - { name: REDIS_URL,   valueFrom: { secretKeyRef: { name: sr-secrets, key: REDIS_URL   } } }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+          readinessProbe:
+            httpGet: { path: /health, port: 3000 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 3000 }
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          lifecycle:
+            preStop: { exec: { command: ["/bin/sh","-c","sleep 5"] } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sr-backend
+  namespace: streetreign
+spec:
+  type: ClusterIP
+  selector: { app: sr-backend }
+  ports: [{ port: 3000, targetPort: 3000 }]
+
+---
+# ── HPA — auto-scale 3–10 pods ────────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sr-backend-hpa
+  namespace: streetreign
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: sr-backend }
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: { name: cpu,    target: { type: Utilization, averageUtilization: 70 } }
+    - type: Resource
+      resource: { name: memory, target: { type: Utilization, averageUtilization: 80 } }
+
+---
+# ── Frontend Deployment ────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sr-frontend
+  namespace: streetreign
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: sr-frontend }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: { app: sr-frontend }
+    spec:
+      containers:
+        - name: frontend
+          image: YOUR_ACCOUNT.dkr.ecr.ap-south-1.amazonaws.com/streetreign-frontend:latest
+          imagePullPolicy: Always
+          ports: [{ containerPort: 80 }]
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { cpu: 200m, memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /, port: 80 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sr-frontend
+  namespace: streetreign
+spec:
+  type: ClusterIP
+  selector: { app: sr-frontend }
+  ports: [{ port: 80, targetPort: 80 }]
+
+---
+# ── ALB Ingress ────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sr-ingress
+  namespace: streetreign
+  annotations:
+    kubernetes.io/ingress.class:                    alb
+    alb.ingress.kubernetes.io/scheme:               internet-facing
+    alb.ingress.kubernetes.io/target-type:          ip
+    alb.ingress.kubernetes.io/listen-ports:         '[{"HTTP":80},{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/ssl-redirect:         "443"
+    alb.ingress.kubernetes.io/certificate-arn:      YOUR_ACM_CERT_ARN
+    alb.ingress.kubernetes.io/healthcheck-path:     /health
+    alb.ingress.kubernetes.io/load-balancer-name:   streetreign-alb
+spec:
+  rules:
+    - host: streetreign.yourdomain.com
+      http:
+        paths:
+          - { path: /api,    pathType: Prefix, backend: { service: { name: sr-backend,  port: { number: 3000 } } } }
+          - { path: /ws,     pathType: Prefix, backend: { service: { name: sr-backend,  port: { number: 3000 } } } }
+          - { path: /health, pathType: Exact,  backend: { service: { name: sr-backend,  port: { number: 3000 } } } }
+          - { path: /,       pathType: Prefix, backend: { service: { name: sr-frontend, port: { number: 80   } } } }
+
+---
+# ── Redis StatefulSet (use ElastiCache in prod) ────────────
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: streetreign-redis
+  namespace: streetreign
+spec:
+  serviceName: streetreign-redis
+  replicas: 1
+  selector:
+    matchLabels: { app: sr-redis }
+  template:
+    metadata:
+      labels: { app: sr-redis }
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          command: [redis-server,"--maxmemory","256mb","--maxmemory-policy","allkeys-lru","--appendonly","yes"]
+          ports: [{ containerPort: 6379 }]
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+          volumeMounts: [{ name: data, mountPath: /data }]
+          readinessProbe: { exec: { command: [redis-cli,ping] }, initialDelaySeconds: 5 }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: gp3
+        resources: { requests: { storage: 5Gi } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: streetreign-redis
+  namespace: streetreign
+spec:
+  clusterIP: None
+  selector: { app: sr-redis }
+  ports: [{ port: 6379, targetPort: 6379 }]

@@ -1,0 +1,126 @@
+# ═══════════════════════════════════════════════════════════
+#  Street Reign — Docker Compose (Full Stack)
+#
+#  Quick start:
+#    docker-compose up --build
+#
+#  With dev UIs (pgAdmin + Redis Commander):
+#    docker-compose --profile dev up --build
+#
+#  Stop & remove volumes:
+#    docker-compose down -v
+# ═══════════════════════════════════════════════════════════
+
+version: "3.9"
+
+services:
+
+  # ── Frontend (Nginx + Game Files) ─────────────────────────
+  frontend:
+    build: { context: ./frontend, dockerfile: Dockerfile }
+    container_name: sr-frontend
+    ports: ["80:80"]
+    depends_on:
+      backend: { condition: service_healthy }
+    networks: [sr-net]
+    restart: unless-stopped
+
+  # ── Backend (Node.js API + WebSocket) ─────────────────────
+  backend:
+    build: { context: ./backend, dockerfile: Dockerfile }
+    container_name: sr-backend
+    environment:
+      NODE_ENV:    production
+      PORT:        3000
+      DB_HOST:     postgres
+      DB_PORT:     5432
+      DB_NAME:     streetreign
+      DB_USER:     postgres
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      REDIS_URL:   redis://redis:6379
+      JWT_SECRET:  ${JWT_SECRET:-dev_secret_change_me_in_prod}
+      WORLD_SEED:  42
+    ports: ["3000:3000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis:    { condition: service_healthy }
+    networks: [sr-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","wget","-qO-","http://localhost:3000/health"]
+      interval: 30s
+      timeout:  10s
+      retries:  3
+      start_period: 20s
+    volumes:
+      - backend-logs:/app/logs
+
+  # ── PostgreSQL ─────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: sr-postgres
+    environment:
+      POSTGRES_DB:       streetreign
+      POSTGRES_USER:     postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      PGDATA:            /var/lib/postgresql/data/pgdata
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./database/migrations:/docker-entrypoint-initdb.d:ro
+    ports: ["5432:5432"]
+    networks: [sr-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres -d streetreign"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+      start_period: 10s
+
+  # ── Redis ──────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: sr-redis
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --appendonly yes
+    volumes: [redis-data:/data]
+    ports: ["6379:6379"]
+    networks: [sr-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+
+  # ── Dev Tools (optional, --profile dev) ───────────────────
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: sr-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL:    admin@local.dev
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports: ["8080:80"]
+    depends_on: [postgres]
+    networks: [sr-net]
+    profiles: [dev]
+
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: sr-redis-ui
+    environment:
+      REDIS_HOSTS: local:redis:6379
+    ports: ["8081:8081"]
+    depends_on: [redis]
+    networks: [sr-net]
+    profiles: [dev]
+
+networks:
+  sr-net:
+    driver: bridge
+    ipam:
+      config: [{ subnet: "172.25.0.0/16" }]
+
+volumes:
+  pg-data:
+  redis-data:
+  backend-logs:
